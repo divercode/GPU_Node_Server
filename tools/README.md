@@ -42,12 +42,14 @@ sudo systemctl enable --now starrail-ip-monitor.service
   "self_cluster": "GPU-Test-01",
   "self_port": 8080,
   "peers": [
-    { "cluster": "GPU-Test-02", "port": 8000, "ip": "192.168.112.105", "gateway_peer": true }
+    { "cluster": "GPU-Test-02", "port": 8000, "gateway_port": 8443, "ip": "192.168.112.105", "gateway_peer": true }
   ],
   "gateway_upstream_file": "/home/test/starrail-compose/gateway/cluster-b.conf",
   "gateway_reload_dir": "/home/test/starrail-compose"
 }
 ```
+
+`port` 用于健康检查（明文 `/healthz`），`gateway_port` 是网关实际转发端口（集群 B mTLS 端口 8443）；不写 `gateway_port` 时沿用 `port`，会把 upstream 改回 8000，导致 mTLS 后 B 不可用。
 
 `gateway_peer`/`gateway_upstream_file` 只配置在公用网关所在服务器；发现 B 新 IP 后会改写 `cluster-b.conf` 并执行 `docker compose exec -T gateway nginx -s reload`。该服务需要以 root 运行才能访问 Docker。
 

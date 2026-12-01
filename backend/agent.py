@@ -15,12 +15,73 @@ import os
 import pwd
 import re
 import socket
+import stat
 import subprocess
 import time
 import urllib.request
 
 QUERY = "index,uuid,temperature.gpu,power.draw,utilization.gpu,memory.used,memory.total"
 FIELDS = ["index", "uuid", "temperature_c", "power_w", "utilization_pct", "memory_used_mb", "memory_total_mb"]
+
+USERNAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
+REQUEST_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+LOG_TAIL_LINES = 200
+LOG_TAIL_BYTES = 128 * 1024
+
+# 命令通道安全参数（main() 中按命令行/环境变量覆盖）：
+# - COMMAND_UID：命令 JSON 必须由该 UID（后端容器内 portal 用户）创建，拒绝其他用户投放的文件；
+# - MIN_JOB_UID：作业属主 UID 下限，拒绝 root / 系统账号。
+COMMAND_UID = int(os.environ.get("PORTAL_COMMAND_UID", "10001"))
+MIN_JOB_UID = int(os.environ.get("PORTAL_MIN_JOB_UID", "1000"))
+
+
+def _is_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def _read_log_tail(owner: str, path: str) -> list[str]:
+    """以作业属主身份读取作业 StdOut 末尾若干行。
+
+    StdOut 路径由提交者控制（如 --output=/etc/shadow），绝不能以 agent 自身（root）
+    权限读取后回传给属主。root 运行时用 runuser 降权到属主读取，由内核做权限判断；
+    非 root 运行时只读取属主自己拥有的普通文件，且不跟随符号链接。
+    """
+    if not path or not os.path.isabs(path) or not USERNAME_RE.fullmatch(owner or ""):
+        return []
+    try:
+        user = pwd.getpwnam(owner)
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return []
+    except (KeyError, OSError):
+        return []
+    data = b""
+    if _is_root():
+        try:
+            result = subprocess.run(
+                ["runuser", "-u", owner, "--", "tail", "-c", str(LOG_TAIL_BYTES), "--", path],
+                check=False, timeout=3, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if result.returncode != 0:
+            return []
+        data = result.stdout[-LOG_TAIL_BYTES:]
+    else:
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            return []
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != user.pw_uid:
+                return []
+            os.lseek(fd, max(0, st.st_size - LOG_TAIL_BYTES), os.SEEK_SET)
+            data = os.read(fd, LOG_TAIL_BYTES)
+        except OSError:
+            return []
+        finally:
+            os.close(fd)
+    return data.decode("utf-8", "replace").splitlines()[-LOG_TAIL_LINES:]
 
 
 def read_nvidia_smi() -> list[dict]:
@@ -119,14 +180,7 @@ def read_slurm_jobs() -> list[dict]:
             job_id_value = int(job_id)
         except ValueError:
             job_id_value = job_id
-        log_tail = []
-        stdout_path = fields.get("StdOut", "").strip('"')
-        if stdout_path and os.path.isfile(stdout_path):
-            try:
-                with open(stdout_path, "r", encoding="utf-8", errors="replace") as fh:
-                    log_tail = [line.rstrip("\n") for line in fh.readlines()[-200:]]
-            except OSError:
-                log_tail = []
+        log_tail = _read_log_tail(owner, fields.get("StdOut", "").strip('"'))
         jobs.append({
             "id": job_id_value,
             "name": fields.get("JobName", "slurm-job").strip('"'),
@@ -151,8 +205,8 @@ def read_slurm_jobs() -> list[dict]:
     return jobs
 
 
+# 批处理脚本目录：root 所有、0755，普通用户不可写，避免 /tmp 下的符号链接攻击。
 SBATCH_DIR = "/var/lib/starrail-jobs"
-SCRIPT_DIR = "/tmp/starrail-jobs"
 
 
 def _slurm_time_limit(value: str) -> str:
@@ -161,19 +215,78 @@ def _slurm_time_limit(value: str) -> str:
     return f"{minutes // 60:02d}:{minutes % 60:02d}:00"
 
 
-def _write_submit_result(result_dir: str, request_id: str, result: dict) -> None:
+class UntrustedCommand(Exception):
+    """命令文件来源不可信（非后端 UID 创建、符号链接、目录可被他人写入等）。"""
+
+
+def _check_command_dir(command_dir: str) -> None:
+    """命令目录不得是符号链接，也不得允许 group/other 写入。"""
+    st = os.lstat(command_dir)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise UntrustedCommand(f"{command_dir} 不是普通目录")
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise UntrustedCommand(f"{command_dir} 允许 group/other 写入，拒绝处理（应为 0700 或 0755）")
+    if COMMAND_UID >= 0 and st.st_uid not in (0, COMMAND_UID):
+        raise UntrustedCommand(f"{command_dir} 属主 UID {st.st_uid} 不是 root 或 {COMMAND_UID}")
+
+
+def _load_command(path: str) -> dict:
+    """不跟随符号链接地读取命令 JSON，并校验文件由后端 UID 创建。"""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
-        target = os.path.join(result_dir, f"result-{request_id}.json")
-        with open(target, "w", encoding="utf-8") as fh:
-            json.dump({"request_id": request_id, **result}, fh, ensure_ascii=False)
-    except Exception:
-        pass
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise UntrustedCommand(f"{path} 不是普通文件")
+        if COMMAND_UID >= 0 and st.st_uid != COMMAND_UID:
+            raise UntrustedCommand(f"{path} 属主 UID {st.st_uid} != 后端 UID {COMMAND_UID}")
+        if st.st_size > 256 * 1024:
+            raise UntrustedCommand(f"{path} 过大")
+        raw = os.read(fd, 256 * 1024)
+    finally:
+        os.close(fd)
+    cmd = json.loads(raw.decode("utf-8"))
+    if not isinstance(cmd, dict):
+        raise ValueError("command must be a JSON object")
+    return cmd
 
 
-def _process_sbatch(path: str, result_dir: str) -> None:
-    with open(path, encoding="utf-8") as fh:
-        cmd = json.load(fh)
-    request_id = str(cmd.get("request_id") or os.path.basename(path).split("-")[-1].split(".")[0])
+def _write_file_nofollow(path: str, data: bytes, mode: int = 0o644, chown_uid: int = -1) -> None:
+    """原子写文件：O_EXCL|O_NOFOLLOW 创建临时文件后 rename，绝不跟随已存在的符号链接。"""
+    directory = os.path.dirname(path)
+    tmp = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.{time.time_ns()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+    try:
+        os.write(fd, data)
+        if chown_uid >= 0 and _is_root():
+            os.fchown(fd, chown_uid, -1)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def _write_submit_result(result_dir: str, request_id: str, result: dict) -> None:
+    if not REQUEST_ID_RE.fullmatch(request_id or ""):
+        return
+    try:
+        payload = json.dumps({"request_id": request_id, **result}, ensure_ascii=False).encode("utf-8")
+        _write_file_nofollow(os.path.join(result_dir, f"result-{request_id}.json"), payload,
+                             mode=0o644, chown_uid=COMMAND_UID)
+    except Exception as exc:
+        print(f"write submit result failed {request_id}: {exc}", flush=True)
+
+
+def _job_user(owner: str):
+    """作业属主必须是存在的普通用户：拒绝 root / 系统账号（UID < MIN_JOB_UID）。"""
+    if not owner or not USERNAME_RE.fullmatch(owner):
+        raise ValueError("invalid owner")
+    user = pwd.getpwnam(owner)
+    if user.pw_uid < MIN_JOB_UID:
+        raise ValueError(f"owner {owner} uid {user.pw_uid} < {MIN_JOB_UID}，拒绝以特权/系统账号提交")
+    return user
+
+
+def _process_sbatch(cmd: dict, request_id: str, result_dir: str) -> None:
     owner = str(cmd.get("owner") or "").strip()
     name = str(cmd.get("name") or "portal-job").strip()
     partition = str(cmd.get("partition") or "gpu").strip()
@@ -183,8 +296,6 @@ def _process_sbatch(path: str, result_dir: str) -> None:
     command_line = str(cmd.get("command_line") or "sleep 30").strip()
     time_limit = str(cmd.get("time") or "1h")
 
-    if not owner or not re.fullmatch(r"[A-Za-z0-9_.-]+", owner):
-        raise ValueError("invalid owner")
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
         raise ValueError("invalid job name")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", partition):
@@ -195,13 +306,19 @@ def _process_sbatch(path: str, result_dir: str) -> None:
         raise ValueError("invalid gpu count")
     if not command_line or len(command_line) > 4096:
         raise ValueError("invalid command")
+    user = _job_user(owner)
+    home = user.pw_dir or f"/home/{owner}"
+    if not re.fullmatch(r"/[A-Za-z0-9_./-]+", home) or ".." in home:
+        raise ValueError("invalid home directory")
 
-    user = pwd.getpwnam(owner)
     os.makedirs(SBATCH_DIR, mode=0o755, exist_ok=True)
-    os.makedirs(SCRIPT_DIR, mode=0o1777, exist_ok=True)
-    script_path = os.path.join(SCRIPT_DIR, f"{request_id}.sb")
-    output_path = f"/tmp/starrail-{owner}-%x-%j.out"
-    os.makedirs("/tmp/starrail-jobs", mode=0o1777, exist_ok=True)
+    st = os.lstat(SBATCH_DIR)
+    if (stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid()
+            or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        raise UntrustedCommand(f"{SBATCH_DIR} 必须是 agent 用户所有、group/other 不可写的目录")
+    script_path = os.path.join(SBATCH_DIR, f"{request_id}.sb")
+    # 输出写到属主家目录（slurmd 以属主身份创建），不再放在全局可写的 /tmp。
+    output_path = f"{home}/starrail-%x-%j.out"
     script = f"""#!/bin/bash
 #SBATCH --job-name={name}
 #SBATCH --partition={partition}
@@ -210,26 +327,31 @@ def _process_sbatch(path: str, result_dir: str) -> None:
 #SBATCH --time={_slurm_time_limit(time_limit)}
 #SBATCH --output={output_path}
 #SBATCH --error={output_path}
-#SBATCH --chdir=/home/{owner}
+#SBATCH --chdir={home}
 # 先执行一条非注释命令，结束 SBATCH 指令头，防止用户命令中的
 # "#SBATCH ..." 被 Slurm 当作资源指令覆盖平台校验后的分区/GPU/时长。
 true
 {command_line}
 """
-    with open(script_path, "w", encoding="utf-8") as fh:
-        fh.write(script)
-    os.chown(script_path, user.pw_uid, user.pw_gid)
-    # slurmd 以 slurm 用户读取批处理脚本，不能用 0600。
-    os.chmod(script_path, 0o644)
-    result = subprocess.run(
-        ["runuser", "-u", owner, "--", "sbatch", "--parsable", script_path],
-        check=False, timeout=8, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
+    # 脚本由 agent（root）持有、0644：属主可读以便 sbatch 提交，但无法在提交前篡改。
+    fd = os.open(script_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        os.write(fd, script.encode("utf-8"))
+        os.fchmod(fd, 0o644)
+    finally:
+        os.close(fd)
+    try:
+        result = subprocess.run(
+            ["runuser", "-u", owner, "--", "sbatch", "--parsable", script_path],
+            check=False, timeout=8, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+    finally:
+        # sbatch 提交时 Slurm 已把脚本复制进 spool，本地副本可删除。
+        try:
+            os.unlink(script_path)
+        except OSError:
+            pass
     if result.returncode != 0:
-        _write_submit_result(result_dir, request_id, {
-            "ok": False, "owner": owner, "name": name,
-            "error": (result.stderr or result.stdout or "sbatch failed").strip()[:1000],
-        })
         raise RuntimeError((result.stderr or result.stdout or "sbatch failed").strip()[:1000])
     slurm_job_id = (result.stdout or "").strip().split(";")[0]
     _write_submit_result(result_dir, request_id, {
@@ -239,34 +361,67 @@ true
     print(f"sbatch {name} owner={owner} job={slurm_job_id} ok", flush=True)
 
 
+def _discard(path: str) -> None:
+    try:
+        os.unlink(path)  # unlink 不跟随符号链接，只删除链接本身
+    except OSError:
+        pass
+
+
 def process_commands(command_dir: str) -> None:
-    """后端通过共享目录下发的 Slurm 命令：scancel 和 sbatch。"""
+    """后端通过共享目录下发的 Slurm 命令：scancel 和 sbatch。
+
+    agent 以 root 运行并会以任意普通用户身份提交作业，因此命令文件必须证明来自后端：
+    目录不可被他人写入、文件为后端 UID 创建的普通文件；否则拒绝并删除。
+    """
     import glob
+    if not os.path.isdir(command_dir):
+        return
+    try:
+        _check_command_dir(command_dir)
+    except (UntrustedCommand, OSError) as exc:
+        print(f"command dir rejected: {exc}", flush=True)
+        return
     for path in sorted(glob.glob(os.path.join(command_dir, "sbatch-*.json"))):
+        request_id = os.path.basename(path)[len("sbatch-"):-len(".json")]
+        if not REQUEST_ID_RE.fullmatch(request_id):
+            print(f"sbatch command rejected {path}: invalid request id", flush=True)
+            _discard(path)
+            continue
         try:
-            _process_sbatch(path, command_dir)
-            os.unlink(path)
+            cmd = _load_command(path)
+        except UntrustedCommand as exc:
+            print(f"sbatch command rejected {path}: {exc}", flush=True)
+            _discard(path)
+            continue
+        except Exception as exc:
+            print(f"sbatch command unreadable {path}: {exc}", flush=True)
+            _write_submit_result(command_dir, request_id, {"ok": False, "error": "命令文件无效"})
+            _discard(path)
+            continue
+        try:
+            if str(cmd.get("request_id") or request_id) != request_id:
+                raise ValueError("request_id mismatch")
+            _process_sbatch(cmd, request_id, command_dir)
         except Exception as exc:
             print(f"sbatch command failed {path}: {exc}", flush=True)
-            request_id = os.path.basename(path).replace("sbatch-", "").split(".")[0]
-            _write_submit_result(command_dir, request_id, {"ok": False, "error": str(exc)[:1000]})
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            _write_submit_result(command_dir, request_id, {
+                "ok": False, "owner": str(cmd.get("owner") or ""), "name": str(cmd.get("name") or ""),
+                "error": str(exc)[:1000],
+            })
+        _discard(path)
     for path in sorted(glob.glob(os.path.join(command_dir, "scancel-*.json"))):
         try:
-            with open(path, encoding="utf-8") as fh:
-                cmd = json.load(fh)
+            cmd = _load_command(path)
             job_id = str(cmd.get("job_id", "")).strip()
             if not job_id or not job_id.isdigit():
                 raise ValueError("invalid job_id")
             subprocess.run(["scancel", job_id], check=True, timeout=10,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            os.unlink(path)
             print(f"scancel {job_id} ok", flush=True)
         except Exception as exc:
             print(f"scancel command failed {path}: {exc}", flush=True)
+        _discard(path)
 
 
 def mock_gpus(server: str, count: int = 8) -> list[dict]:
@@ -297,6 +452,7 @@ def post(backend: str, server: str, gpus: list[dict], jobs: list[dict], token: s
 
 
 def main():
+    global COMMAND_UID, MIN_JOB_UID
     parser = argparse.ArgumentParser(description="GPU 服务器采集 agent")
     parser.add_argument("--server", default=socket.gethostname(), help="config.json 中的服务器名，如 gpu-01")
     parser.add_argument("--backend", default="http://127.0.0.1:8000")
@@ -305,7 +461,13 @@ def main():
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--mock", action="store_true", help="没有 GPU 时发送模拟数据")
     parser.add_argument("--command-dir", default="/home/test/portal-commands")
+    parser.add_argument("--command-uid", type=int, default=COMMAND_UID,
+                        help="命令文件必须由该 UID 创建（后端容器内 portal 用户，默认 10001；-1 关闭校验，不建议）")
+    parser.add_argument("--min-job-uid", type=int, default=MIN_JOB_UID,
+                        help="允许提交作业的最小 UID，拒绝 root/系统账号（默认 1000）")
     args = parser.parse_args()
+    COMMAND_UID = args.command_uid
+    MIN_JOB_UID = args.min_job_uid
 
     while True:
         try:

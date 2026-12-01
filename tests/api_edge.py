@@ -5,13 +5,18 @@ Requires a logged-in admin via Playwright (Dex credentials).
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 from playwright.sync_api import sync_playwright
 
-BASE = "http://192.168.112.230:8080/"
-ADMIN = ("linya", "Admin@12345")
-NORMAL = ("hpcuser", "Admin@12345")
+BASE = os.environ.get("PORTAL_TEST_BASE_URL", "http://192.168.112.230:8080/")
+# 凭据只从环境变量读取，不要写进仓库。
+ADMIN = (os.environ.get("PORTAL_TEST_ADMIN_USER", ""), os.environ.get("PORTAL_TEST_ADMIN_PASSWORD", ""))
+NORMAL = (os.environ.get("PORTAL_TEST_USER", ""), os.environ.get("PORTAL_TEST_USER_PASSWORD", ""))
+if not all(ADMIN) or not all(NORMAL):
+    sys.exit("请设置 PORTAL_TEST_ADMIN_USER / PORTAL_TEST_ADMIN_PASSWORD / "
+             "PORTAL_TEST_USER / PORTAL_TEST_USER_PASSWORD 环境变量")
 
 
 def login(page, username, password):

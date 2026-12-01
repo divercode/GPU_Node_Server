@@ -9,3 +9,8 @@ dex/config.rendered.yaml
 **/__pycache__/
 frontend/preview/
 *.pyc
+# mTLS 证书私钥 / CA（由 deploy/gen-cluster-b-certs.sh 生成，不入库）
+deploy/certs/cluster-b/
+deploy/certs/cluster-b-server/
+deploy/certs/cluster-b-ca/
+*.key

@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-BASE = "http://192.168.112.230:8080/"
-USER = "linya"
-PASSWORD = "Admin@12345"
+BASE = os.environ.get("PORTAL_TEST_BASE_URL", "http://192.168.112.230:8080/")
+# 凭据只从环境变量读取，不要写进仓库。
+USER = os.environ.get("PORTAL_TEST_ADMIN_USER", "")
+PASSWORD = os.environ.get("PORTAL_TEST_ADMIN_PASSWORD", "")
+if not USER or not PASSWORD:
+    sys.exit("请设置 PORTAL_TEST_ADMIN_USER / PORTAL_TEST_ADMIN_PASSWORD 环境变量")
 ROUTES = ["entrance", "dashboard", "catalog", "jobs", "monitor", "gpus", "alerts", "rules", "usage", "users", "audit", "system"]
 DESTRUCTIVE = {"logout", "cancel-job", "ack-alert", "toggle-rule", "export", "submit-job"}
 GENERIC = "该操作尚未接入当前集群，未执行"

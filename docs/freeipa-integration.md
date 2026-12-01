@@ -101,7 +101,7 @@ Dex 仍保留 OIDC client：
 
 ```text
 用户名：linya
-密码：Admin@12345
+密码：<见运维密码库，不在仓库中保存>
 ```
 
 FreeIPA 中的认证类型已设置为：

@@ -88,3 +88,27 @@ tail -f /home/test/ip_alerts.jsonl
 
 先通过 `http://192.168.112.230:8080/portal.crt` 下载证书，安装到「受信任的根证书颁发机构」，再访问 HTTPS。
 
+## 7. P0 安全加固上线步骤
+
+> 230 上实际运行的网关配置含 443/8443 TLS，而仓库 `gateway/portal.conf.template` 只有 8080。
+> 上线前把本节涉及的 `/__authz/ipa`、`/ipa/`、`/cluster-b/*` 改动**合并进 230 上的现行模板**，不要直接覆盖。
+
+1. **凭据轮换（必须）**：`Admin@12345` 等演示密码已在 Git 历史中，且曾被用作 FreeIPA `linya` / `admin` / `dex-bind` 的真实密码。
+   在 FreeIPA 中全部改掉，新的 dex-bind 密码写入 `.env` 的 `PORTAL_LDAP_BIND_PASSWORD`（Compose 不再提供默认值）。
+2. **命令目录**（230、105 各一次）：agent 现在只处理后端 UID 10001 创建的命令文件，目录不得允许 group/other 写入：
+   ```bash
+   sudo chown 10001:10001 /home/test/portal-commands && sudo chmod 0700 /home/test/portal-commands
+   sudo install -d -o root -g root -m 0755 /var/lib/starrail-jobs
+   ```
+   作业属主 UID 必须 ≥ 1000（`--min-job-uid`），作业输出改到属主家目录 `~/starrail-<作业名>-<JobId>.out`。
+3. **A ↔ B mTLS**：
+   ```bash
+   sh deploy/gen-cluster-b-certs.sh /root/starrail-certs        # 任意主机生成一次
+   # 230：/root/starrail-certs/cluster-b/*        → <项目>/deploy/certs/cluster-b/        （client.key 属主 101）
+   # 105：/root/starrail-certs/cluster-b-server/* → <项目>/deploy/certs/cluster-b-server/ （server.key 属主 10001）
+   # cluster-b-ca/ 离线保存
+   ```
+   - 105 防火墙放行 230 → 8443；`gateway/cluster-b.conf` 已指向 `:8443`，IP 监控配置给 B 加 `"gateway_port": 8443`。
+   - 先重启 105 backend（缺证书会拒绝启动），再重启 230 gateway（日志应出现 `cluster-b upstream: mTLS enabled`）。
+4. **验证**：普通用户访问 `/ipa/` 返回 403、管理员可进入 FreeIPA 登录页；从 230 以外主机带网关密钥直连 `105:8000/api/v1/me` 返回 401。
+

@@ -182,7 +182,8 @@ services:
       PORTAL_PROMETHEUS_URL: ${PORTAL_PROMETHEUS_URL:-http://192.168.112.230:9090}
       PORTAL_LDAP_URL: ${PORTAL_LDAP_URL:-ldap://192.168.112.230:389}
       PORTAL_LDAP_BIND_DN: ${PORTAL_LDAP_BIND_DN:-uid=dex-bind,cn=users,cn=accounts,dc=hpc,dc=internal}
-      PORTAL_LDAP_BIND_PASSWORD: ${PORTAL_LDAP_BIND_PASSWORD:-Admin@12345}
+      # 不提供默认密码：未设置时用户目录降级为空列表。
+      PORTAL_LDAP_BIND_PASSWORD: ${PORTAL_LDAP_BIND_PASSWORD:-}
       PORTAL_LDAP_BASE_DN: ${PORTAL_LDAP_BASE_DN:-dc=hpc,dc=internal}
       TZ: Asia/Shanghai
     depends_on:
@@ -231,6 +232,8 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - ./gateway/cluster-b.conf:/etc/nginx/conf.d/cluster-b.conf:ro
+      # 集群 B mTLS 客户端证书（ca.crt / client.crt / client.key，见 deploy/gen-cluster-b-certs.sh）。
+      - ./deploy/certs/cluster-b:/etc/nginx/certs/cluster-b:ro
     depends_on:
       backend:
         condition: service_healthy

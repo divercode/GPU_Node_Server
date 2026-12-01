@@ -30,6 +30,7 @@ SESSION_TTL_SECONDS = int(os.environ.get("PORTAL_SESSION_TTL_SECONDS", "28800"))
 COOKIE_NAME = os.environ.get("PORTAL_SESSION_COOKIE", "portal_session")
 CSRF_HEADER = "X-CSRF-Token"
 PROXY_SECRET = os.environ.get("PORTAL_PROXY_SECRET", "")
+REQUIRE_MTLS = os.environ.get("PORTAL_PROXY_REQUIRE_MTLS", "0").lower() in ("1", "true", "yes")
 AUTH_MODE = os.environ.get("AUTH_MODE", "proxy").lower()
 LOCAL_MODE = AUTH_MODE == "local"
 
@@ -167,10 +168,8 @@ def client_ip(headers, remote_addr: str, trust_forwarded: bool = False) -> str:
     return remote
 
 
-def identity_from_proxy(headers, remote_addr: str = "") -> dict:
-    expected = PROXY_SECRET
-    supplied = headers.get("X-Portal-Proxy-Secret", "")
-    if not expected or not hmac.compare_digest(expected, supplied):
+def identity_from_proxy(headers, remote_addr: str = "", via_mtls: bool = False) -> dict:
+    if not proxy_secret_ok(headers, via_mtls):
         raise AuthError("AUTH_REQUIRED", 401, "未认证：请求未经受信任的网关")
     username = headers.get("X-Auth-Request-User", "").strip()
     email = headers.get("X-Auth-Request-Email", "").strip()
@@ -184,6 +183,65 @@ def identity_from_proxy(headers, remote_addr: str = "") -> dict:
     if not identity.get("roles"):
         raise AuthError("FORBIDDEN", 403, "无权限：未映射到平台角色")
     return identity
+
+
+OAUTH2_AUTH_URL = os.environ.get("PORTAL_OAUTH2_AUTH_URL", "http://oauth2-proxy:4180/oauth2/auth")
+_authz_lock = threading.Lock()
+_authz_cache: dict[str, tuple[float, dict | None]] = {}
+AUTHZ_CACHE_SECONDS = 30
+
+
+def identity_from_oauth2_cookie(cookie_header: str, client_ip_value: str = "") -> dict | None:
+    """用浏览器的 oauth2-proxy 会话 cookie 反查身份（供网关 auth_request 子请求使用）。
+
+    网关的 auth_request 子请求里拿不到 oauth2-proxy 注入的身份头，因此由后端
+    带着原始 Cookie 调用 oauth2-proxy /oauth2/auth；返回 None 表示未登录。
+    结果按 cookie 哈希缓存 30 秒，避免 FreeIPA 页面每个静态资源都回源。
+    """
+    import urllib.error
+    import urllib.request
+
+    if not cookie_header:
+        return None
+    key = hashlib.sha256(cookie_header.encode("utf-8")).hexdigest()
+    now = time.time()
+    with _authz_lock:
+        cached = _authz_cache.get(key)
+        if cached and cached[0] > now:
+            return cached[1]
+    req = urllib.request.Request(OAUTH2_AUTH_URL, headers={"Cookie": cookie_header}, method="GET")
+    identity = None
+    try:
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            headers = resp.headers
+            username = (headers.get("X-Auth-Request-Preferred-Username")
+                        or headers.get("X-Auth-Request-User") or "").strip()
+            email = (headers.get("X-Auth-Request-Email") or "").strip()
+            groups = [g.strip() for g in (headers.get("X-Auth-Request-Groups") or "").split(",") if g.strip()]
+            if 200 <= resp.status < 300 and (username or email):
+                identity = make_identity(username=username, groups=groups, email=email,
+                                         auth_mode="proxy", client_ip=client_ip_value)
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (401, 403):
+            raise
+    with _authz_lock:
+        if len(_authz_cache) > 1000:
+            _authz_cache.clear()
+        _authz_cache[key] = (now + AUTHZ_CACHE_SECONDS, identity)
+    return identity
+
+
+def proxy_secret_ok(headers, via_mtls: bool = False) -> bool:
+    """网关请求校验：共享密钥；跨主机部署（集群 B）再要求请求来自 mTLS 监听端口。
+
+    PORTAL_PROXY_REQUIRE_MTLS=1 时，明文端口上即使带了正确密钥也拒绝，
+    避免密钥在局域网明文传输被嗅探后被直接重放。
+    """
+    if REQUIRE_MTLS and not via_mtls:
+        return False
+    expected = PROXY_SECRET
+    supplied = headers.get("X-Portal-Proxy-Secret", "")
+    return bool(expected) and hmac.compare_digest(expected, supplied)
 
 
 def verify_password(password: str, encoded: str) -> bool:
