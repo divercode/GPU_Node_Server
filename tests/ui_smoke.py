@@ -7,14 +7,18 @@ Requires Playwright + Edge/Chromium. Logs in via Dex if redirected.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://192.168.112.230:8080/"
-USER = "linya"
-PASSWORD = "Admin@12345"
+BASE = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("PORTAL_TEST_BASE_URL", "http://192.168.112.230:8080/")
+# 凭据只从环境变量读取，不要写进仓库。
+USER = os.environ.get("PORTAL_TEST_ADMIN_USER", "")
+PASSWORD = os.environ.get("PORTAL_TEST_ADMIN_PASSWORD", "")
+if not USER or not PASSWORD:
+    sys.exit("请设置 PORTAL_TEST_ADMIN_USER / PORTAL_TEST_ADMIN_PASSWORD 环境变量")
 
 ROUTES = [
     "entrance", "dashboard", "catalog", "jobs", "monitor", "gpus",

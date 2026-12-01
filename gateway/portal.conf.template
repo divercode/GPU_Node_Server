@@ -126,8 +126,26 @@ server {
     proxy_send_timeout 1h;
   }
 
+  # /ipa/ 鉴权子请求：后端用 oauth2-proxy 会话反查身份，仅平台管理员返回 2xx。
+  location = /__authz/ipa {
+    internal;
+    proxy_pass http://portal_api/api/v1/authz/ipa;
+    proxy_http_version 1.1;
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    proxy_set_header Connection "";
+    proxy_set_header Cookie $http_cookie;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Portal-Proxy-Secret "${PORTAL_PROXY_SECRET}";
+    proxy_connect_timeout 3s;
+    proxy_read_timeout 5s;
+  }
+
   # FreeIPA 管理：同源 HTTP 反代，避免内部自签名证书告警。
+  # 必须先通过平台 SSO 且具备 admin 角色；FreeIPA 自身登录仍然生效。
   location /ipa/ {
+    auth_request /__authz/ipa;
+    error_page 401 = @oauth2_signin;
     proxy_pass https://192.168.112.230;
     proxy_ssl_verify off;
     proxy_set_header Host $http_host;
@@ -174,7 +192,8 @@ server {
     auth_request_set $streamb_user $upstream_http_x_auth_request_preferred_username;
     auth_request_set $streamb_email $upstream_http_x_auth_request_email;
     auth_request_set $streamb_groups $upstream_http_x_auth_request_groups;
-    proxy_pass http://cluster_b_backend/api/v1/stream/;
+    proxy_pass __CLUSTER_B_SCHEME__://cluster_b_backend/api/v1/stream/;
+    include /tmp/nginx/cluster-b-tls.inc;
     proxy_http_version 1.1;
     proxy_set_header Connection "";
     proxy_set_header Host $http_host;
@@ -192,6 +211,8 @@ server {
 
   # 公用前端 → 第二集群独立后端。认证和身份头复用本网关，
   # 后端只信任带同一 PORTAL_PROXY_SECRET 的请求。
+  # 挂载了 /etc/nginx/certs/cluster-b/{ca.crt,client.crt,client.key} 时走 mTLS（见 deploy/gen-cluster-b-certs.sh），
+  # 否则退回明文 HTTP 并在启动日志告警。
   location /cluster-b/api/ {
     auth_request /oauth2/auth;
     error_page 401 = @oauth2_signin;
@@ -200,7 +221,8 @@ server {
     auth_request_set $auth_email_b $upstream_http_x_auth_request_email;
     auth_request_set $auth_groups_b $upstream_http_x_auth_request_groups;
 
-    proxy_pass http://cluster_b_backend/api/;
+    proxy_pass __CLUSTER_B_SCHEME__://cluster_b_backend/api/;
+    include /tmp/nginx/cluster-b-tls.inc;
     proxy_http_version 1.1;
     proxy_set_header Connection "";
     proxy_set_header Host $http_host;

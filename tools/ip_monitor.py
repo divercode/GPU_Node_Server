@@ -172,7 +172,8 @@ def main():
                                  "healthy": True, "last_seen": now(), "role": "peer"}
                 fails[name] = 0
                 if peer.get("gateway_peer"):
-                    sync_gateway_upstream(cfg, old_ip, port)
+                    # gateway_port：网关实际转发端口（集群 B 启用 mTLS 后为 8443），健康检查仍走 port。
+                    sync_gateway_upstream(cfg, old_ip, int(peer.get("gateway_port") or port))
                 continue
             fails[name] += 1
             found = scan(port)
@@ -184,7 +185,7 @@ def main():
                                  "healthy": True, "last_seen": now(), "role": "peer"}
                 fails[name] = 0
                 if peer.get("gateway_peer"):
-                    sync_gateway_upstream(cfg, new_ip, port)
+                    sync_gateway_upstream(cfg, new_ip, int(peer.get("gateway_port") or port))
             else:
                 entries[name] = {"name": name, "ip": old_ip or "", "port": port,
                                  "healthy": False, "last_seen": now(), "role": "peer"}

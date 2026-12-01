@@ -7,8 +7,24 @@
 #   docker compose -f docker-compose.yml -f deploy/docker-compose.backend-only.yml up -d backend
 #   docker compose stop gateway dex oauth2-proxy
 #
-# 生产环境应通过防火墙只允许公用网关 IP 访问 8000。
+# 生产环境应通过防火墙只允许公用网关 IP 访问 8000 / 8443。
+#
+# 端口：
+#   8443  mTLS，公用网关 A 的 /cluster-b/api/* 只走这里（PORTAL_PROXY_REQUIRE_MTLS=1，
+#         明文 8000 上带网关密钥的请求一律拒绝）；
+#   8000  明文，仅 /healthz、GPU agent 采集、Alertmanager webhook（各自 token 校验）与 IP 监控健康检查。
+# 启动前先用 deploy/gen-cluster-b-certs.sh 生成证书，并把 cluster-b-server/ 放到本机
+# deploy/certs/cluster-b-server/（server.key 属主 UID 10001）；缺证书时后端拒绝启动（fail-closed）。
 services:
   backend:
     ports:
       - "192.168.112.105:8000:8000"
+      - "192.168.112.105:8443:8443"
+    volumes:
+      - ./deploy/certs/cluster-b-server:/app/tls:ro
+    environment:
+      PORTAL_TLS_PORT: "8443"
+      PORTAL_TLS_CERT: /app/tls/server.crt
+      PORTAL_TLS_KEY: /app/tls/server.key
+      PORTAL_TLS_CLIENT_CA: /app/tls/ca.crt
+      PORTAL_PROXY_REQUIRE_MTLS: "1"

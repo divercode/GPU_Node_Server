@@ -781,6 +781,10 @@ class Handler(BaseHTTPRequestHandler):
         return "; ".join(parts)
 
     # ---------- identity ----------
+    def _via_mtls(self) -> bool:
+        """请求是否来自已校验客户端证书的 mTLS 监听端口。"""
+        return bool(getattr(self.server, "mtls", False))
+
     def _client_ip(self, trust_forwarded=False) -> str:
         return A.client_ip(self.headers, self.client_address[0], trust_forwarded=trust_forwarded)
 
@@ -795,7 +799,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise A.AuthError("AUTH_REQUIRED", 401, "会话已撤销或过期")
                 identity["client_ip"] = self._client_ip(trust_forwarded=False)
                 return identity
-            return A.identity_from_proxy(self.headers, self.client_address[0])
+            return A.identity_from_proxy(self.headers, self.client_address[0], via_mtls=self._via_mtls())
         except A.AuthError as exc:
             if optional:
                 return None
@@ -901,6 +905,8 @@ class Handler(BaseHTTPRequestHandler):
         # 静态资源：生产由网关托管；local 模式由后端托管并受登录保护。
         if not path.startswith("/api/"):
             return self._static_or_login(path, parsed.query)
+        if path == "/api/v1/authz/ipa":
+            return self._authz_ipa()
 
         identity = self._identity()
         if identity is None:
@@ -1233,6 +1239,25 @@ class Handler(BaseHTTPRequestHandler):
         return self._envelope(None, status=404, code="NOT_FOUND", message="接口不存在")
 
     # ---------- handlers ----------
+    def _authz_ipa(self):
+        """网关 auth_request 子请求：仅平台管理员可访问 /ipa/（FreeIPA Web UI）。
+
+        202 放行；401 由网关转去 OIDC 登录；403 拒绝。
+        """
+        if A.LOCAL_MODE or not A.proxy_secret_ok(self.headers, self._via_mtls()):
+            return self._envelope(None, status=403, code="FORBIDDEN", message="仅受信任网关可调用")
+        source_ip = self._client_ip(trust_forwarded=True)
+        try:
+            identity = A.identity_from_oauth2_cookie(self.headers.get("Cookie", ""), source_ip)
+        except Exception as exc:
+            print(f"[authz] oauth2-proxy check failed: {type(exc).__name__}: {exc}", flush=True)
+            return self._envelope(None, status=503, code="AUTHZ_UNAVAILABLE", message="身份校验暂不可用")
+        if identity is None:
+            return self._envelope(None, status=401, code="AUTH_REQUIRED", message="未认证")
+        if not A.has_role(identity, "admin"):
+            return self._envelope(None, status=403, code="FORBIDDEN", message="仅平台管理员可访问 FreeIPA")
+        return self._envelope({"username": identity.get("username")}, status=202)
+
     def _login_post(self):
         if not A.LOCAL_MODE:
             return self._envelope(None, status=404, code="NOT_FOUND", message="生产模式请走 OIDC 登录")
@@ -1411,12 +1436,65 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class MTLSThreadingHTTPServer(ThreadingHTTPServer):
+    """mTLS 监听：TLS 握手放在每个连接的工作线程里，慢客户端不会阻塞 accept。
+
+    CERT_REQUIRED：只有持有平台私有 CA 签发的客户端证书（公用网关 A）才能建立连接；
+    该端口上的请求在 _via_mtls() 中视为已通过网关身份校验。
+    """
+    mtls = True
+
+    def __init__(self, server_address, handler_cls, context: ssl.SSLContext):
+        self.ssl_context = context
+        super().__init__(server_address, handler_cls)
+
+    def finish_request(self, request, client_address):
+        request.settimeout(10)
+        try:
+            tls = self.ssl_context.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError) as exc:
+            print(f"[mtls] handshake rejected {client_address[0]}: {type(exc).__name__}: {exc}", flush=True)
+            return
+        try:
+            tls.settimeout(None)
+            self.RequestHandlerClass(tls, client_address, self)
+        finally:
+            try:
+                tls.close()
+            except OSError:
+                pass
+
+
+def start_mtls_server(host: str):
+    """PORTAL_TLS_CERT/KEY/CLIENT_CA 全部配置时，在 PORTAL_TLS_PORT 额外启动 mTLS 监听。"""
+    cert = os.environ.get("PORTAL_TLS_CERT", "").strip()
+    key = os.environ.get("PORTAL_TLS_KEY", "").strip()
+    client_ca = os.environ.get("PORTAL_TLS_CLIENT_CA", "").strip()
+    if not (cert or key or client_ca):
+        if A.REQUIRE_MTLS:
+            raise RuntimeError("PORTAL_PROXY_REQUIRE_MTLS=1 但未配置 PORTAL_TLS_CERT/KEY/CLIENT_CA")
+        return None
+    if not (cert and key and client_ca):
+        raise RuntimeError("mTLS 需要同时配置 PORTAL_TLS_CERT、PORTAL_TLS_KEY、PORTAL_TLS_CLIENT_CA")
+    port = int(os.environ.get("PORTAL_TLS_PORT", "8443"))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cert, key)
+    context.load_verify_locations(cafile=client_ca)
+    context.verify_mode = ssl.CERT_REQUIRED
+    httpd = MTLSThreadingHTTPServer((host, port), Handler, context)
+    threading.Thread(target=httpd.serve_forever, name="mtls-server", daemon=True).start()
+    print(f"StarRail portal mTLS listener on https://{host}:{port} require_mtls={A.REQUIRE_MTLS}")
+    return httpd
+
+
 def main():
     parser = argparse.ArgumentParser(description="星轨算力平台后端")
     parser.add_argument("--host", default=os.environ.get("PORTAL_BIND", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORTAL_PORT", "8000")))
     args = parser.parse_args()
     init_persistence()
+    start_mtls_server(args.host)
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     host, port = httpd.server_address[:2]
     print(f"StarRail portal backend on http://{host}:{port} auth_mode={A.AUTH_MODE}")
